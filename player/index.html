@@ -35,7 +35,7 @@
 <div id="dbg"></div>
 <script>
 (function(){
-  var VERSION = '1.3.0';
+  var VERSION = '1.3.1';
   var SB_URL = 'https://qeawswbursiypqovychg.supabase.co';
   var SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFlYXdzd2J1cnNpeXBxb3Z5Y2hnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzOTU4MzgsImV4cCI6MjEwOTk3MTgzOH0.Q_IHiGWSrqM_eOaSaEBUlQLmN-E4ddBKiSKTceOPL2Q';
   var POLL_MS = 60000;
@@ -167,11 +167,16 @@
     el.innerHTML = '';
     if (it.kind === 'video') {
       var v = document.createElement('video');
-      v.src = it.url; v.muted = true; v.autoplay = true; v.playsInline = true;
+      // Samsung ekranlar blob: adresinden video oynatamayabiliyor; önce doğrudan adres, olmazsa yerel kopya
+      var srcs = [it.remote]; if (it.url && it.url !== it.remote) srcs.push(it.url);
+      v.src = srcs.shift(); v.muted = true; v.autoplay = true; v.playsInline = true;
       v.setAttribute('muted',''); v.setAttribute('playsinline','');
       if (items.length === 1) v.loop = true;
       v.onended = function(){ next(); };
-      v.onerror = function(){ timer = setTimeout(next, 1000); };
+      v.onerror = function(){
+        if (srcs.length) { v.src = srcs.shift(); var q = v.play(); if (q && q.catch) q.catch(function(){}); return; }
+        dbg('video oynatılamadı'); timer = setTimeout(next, 1000);
+      };
       el.appendChild(v);
       var p = v.play(); if (p && p.catch) p.catch(function(){});
       timer = setTimeout(next, 10 * 60 * 1000); // emniyet
