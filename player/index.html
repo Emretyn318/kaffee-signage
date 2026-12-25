@@ -35,7 +35,7 @@
 <div id="dbg"></div>
 <script>
 (function(){
-  var VERSION = '1.3.2';
+  var VERSION = '1.4.0';
   var SB_URL = 'https://qeawswbursiypqovychg.supabase.co';
   var SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFlYXdzd2J1cnNpeXBxb3Z5Y2hnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzOTU4MzgsImV4cCI6MjEwOTk3MTgzOH0.Q_IHiGWSrqM_eOaSaEBUlQLmN-E4ddBKiSKTceOPL2Q';
   var POLL_MS = 60000;
@@ -53,7 +53,12 @@
   if (rot === '90' || rot === '270') cls.push('r' + rot);
   document.body.className = cls.join(' ');
   // internet yokken de açılabilmesi için sayfanın kendisini cihazda sakla
-  if ('serviceWorker' in navigator && !PREVIEW) { try { navigator.serviceWorker.register('sw.js'); } catch(e){} }
+  // Medyayı da cihazdan verir (sw.js); internet yokken ekran açılınca son içerik oynar.
+  var swReg = null;
+  if ('serviceWorker' in navigator && !PREVIEW) {
+    try { navigator.serviceWorker.register('sw.js').then(function(r){ swReg = r; }, function(){}); } catch(e){}
+  }
+  function swAktif(){ return !!(navigator.serviceWorker && navigator.serviceWorker.controller); }
   if (qs('debug')) document.getElementById('dbg').style.display = 'block';
 
   var items = [], sig = '', idx = -1, timer = null, cur = 'a';
@@ -102,17 +107,25 @@
       try { var m = JSON.parse(xhr.responseText); if (!PREVIEW) store('sig_manifest', xhr.responseText); apply(m); } catch(e){ dbg('parse'); }
     };
     xhr.onerror = xhr.ontimeout = function(){ dbg('offline, cache'); };
-    xhr.send(JSON.stringify(PREVIEW ? { p_code: code } : { p_code: code, p_info: { v: VERSION, ua: navigator.userAgent, w: screen.width, h: screen.height } }));
+    xhr.send(JSON.stringify(PREVIEW ? { p_code: code } : { p_code: code, p_info: { v: VERSION, ua: navigator.userAgent, w: screen.width, h: screen.height, sw: swAktif() ? 1 : 0, mc: mediaCount } }));
   }
 
   // ---- Yerel hafıza (Cache Storage): her dosya bir kez indirilir, sonra cihazdan oynar ----
-  // Not: hafızadaki dosyalar otomatik silinmez.
-  var CACHE = 'sig-media-v1';
+  // sw.js çalışıyorsa dosyayı o saklar ve video/resim doğrudan adresinden (cihazdaki kopyadan) oynar.
+  // sw.js yoksa (ilk açılış, eski cihaz) eski yol: sayfa kendisi saklar ve blob adresi verir.
+  var CACHE = 'sig-media-v1';   // sw.js'teki MEDIA ile aynı
+  var mediaCount = null;
   var hasCache = !!(window.caches && window.isSecureContext !== false);
   var blobUrls = {};   // remote url -> object url
 
   function localUrl(remote){
     if (!hasCache) return Promise.resolve(remote);
+    if (swAktif()) {
+      return fetch(remote, { mode: 'cors' }).then(function(r){
+        if (!r.ok) throw new Error('http ' + r.status);
+        return remote;                       // artık cihazda; oynatıcı adresten ister, sw.js kopyadan verir
+      }).catch(function(){ return remote; });
+    }
     if (blobUrls[remote]) return Promise.resolve(blobUrls[remote]);
     return caches.open(CACHE).then(function(c){
       return c.match(remote).then(function(hit){
@@ -127,6 +140,64 @@
     }).catch(function(){ return remote; });  // hata olursa doğrudan internetten oynat
   }
 
+
+  // ---- Temizlik (önbelleğin eskimesi) ----
+  // Kural: bir dosya son 7 günde hiçbir listede yoksa silinir (sabah/akşam gibi dönüşümlü
+  // listeler her gün yeniden inmesin diye 7 gün). Cihazın yeri %80'i geçerse şu anki listede
+  // olmayan her şey hemen silinir. Şu anki listedeki dosyaya hiç dokunulmaz.
+  var KEEP_MS = 7 * 24 * 3600 * 1000;
+  function temizlik(list){
+    if (!window.caches || PREVIEW) return;
+    var now = Date.now(), seen = {};
+    try { seen = JSON.parse(store('sig_media_seen') || '{}') || {}; } catch(e){ seen = {}; }
+    var current = {};
+    list.forEach(function(i){ current[i.remote] = 1; seen[i.remote] = now; });
+    var dolu = Promise.resolve(false);
+    if (navigator.storage && navigator.storage.estimate) {
+      dolu = navigator.storage.estimate().then(function(e){ return e.quota && e.usage / e.quota > 0.8; }, function(){ return false; });
+    }
+    dolu.then(function(full){
+      return caches.open(CACHE).then(function(c){
+        return c.keys().then(function(reqs){
+          var silinen = 0;
+          return Promise.all(reqs.map(function(r){
+            var u = r.url;
+            if (current[u]) return null;
+            if (full || !seen[u] || now - seen[u] > KEEP_MS) { silinen++; delete seen[u]; return c.delete(r); }
+            return null;
+          })).then(function(){ mediaCount = reqs.length - silinen; });
+        });
+      });
+    }).then(function(){
+      Object.keys(seen).forEach(function(u){ if (!current[u] && now - seen[u] > KEEP_MS) delete seen[u]; });
+      store('sig_media_seen', JSON.stringify(seen));
+    }).catch(function(){});
+  }
+
+  // ---- Sürüm denetimi ----
+  // player/version.json'daki sürüm bu sayfanınkinden farklıysa, sıradaki içerik geçişinde
+  // sayfa yenilenir (yayın kesilmez). GitHub Pages'in önbelleği eski sayfayı verirse döngüye
+  // girmemek için en fazla 30 dakikada bir yenilenir. Geri almak: commit'i geri al, version.json eskiye döner.
+  var yeniSurum = false;
+  function surumDenetle(){
+    if (PREVIEW) return;
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', 'version.json?t=' + Date.now());
+    xhr.timeout = 15000;
+    xhr.onload = function(){
+      if (xhr.status !== 200) return;
+      try { var j = JSON.parse(xhr.responseText); if (j.v && j.v !== VERSION) { yeniSurum = true; if (swReg) swReg.update(); } } catch(e){}
+    };
+    xhr.send();
+  }
+  function surumGecis(){
+    if (!yeniSurum) return false;
+    var son = Number(store('sig_upd_at') || 0);
+    if (Date.now() - son < 30 * 60 * 1000) return false;
+    store('sig_upd_at', String(Date.now()));
+    location.reload();
+    return true;
+  }
 
   var applySeq = 0;
   function apply(m){
@@ -152,13 +223,15 @@
     p.then(function(){
       if (seq !== applySeq) return;   // bu arada yeni liste geldiyse bırak
       items = list; msg('');
+      temizlik(list);
       if (timer) clearTimeout(timer);
       idx = -1; next();
-      dbg((m.schedule || 'zamanlama yok') + ' · ' + list.length + ' öğe · ' + (hasCache ? 'yerel' : 'online'));
+      dbg((m.schedule || 'zamanlama yok') + ' · ' + list.length + ' öğe · ' + (swAktif() ? 'sw' : (hasCache ? 'yerel' : 'online')));
     });
   }
 
   function next(){
+    if (surumGecis()) return;
     if (!items.length) return;
     idx = (idx + 1) % items.length;
     var it = items[idx];
@@ -168,6 +241,7 @@
     if (it.kind === 'video') {
       var v = document.createElement('video');
       // Samsung ekranlar blob: adresinden video oynatamayabiliyor; önce doğrudan adres, olmazsa yerel kopya
+      // sw.js varsa it.url === it.remote ve dosya cihazdaki kopyadan gelir
       var srcs = [it.remote]; if (it.url && it.url !== it.remote) srcs.push(it.url);
       v.src = srcs.shift(); v.muted = true; v.autoplay = true; v.playsInline = true;
       v.setAttribute('muted',''); v.setAttribute('playsinline','');
@@ -205,6 +279,8 @@
   if (cached) { try { apply(JSON.parse(cached)); } catch(e){} } else { msg('Yükleniyor…'); }
   fetchManifest();
   setInterval(fetchManifest, POLL_MS);
+  surumDenetle();
+  setInterval(function(){ surumDenetle(); if (yeniSurum && !items.length) surumGecis(); }, 5 * 60 * 1000);
   // Samsung uygulaması içinde çalışıyorsa "açıldım" sinyali ver (uygulama takılırsa yeniden yükler)
   setInterval(function(){ try { if (window.parent !== window) window.parent.postMessage('sig-alive', '*'); } catch(e){} }, 15000);
   try { if (window.parent !== window) window.parent.postMessage('sig-alive', '*'); } catch(e){}
